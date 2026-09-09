@@ -226,3 +226,20 @@ def test_fuse_allreduce_rms_config_gate(fuse, rejected):
                 pass_config=PassConfig(fuse_allreduce_rms=fuse)
             ),
         )
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["should_custom_all_gather", "should_custom_reduce_scatter"],
+)
+def test_all_gather_and_reduce_scatter_refused_under_batch_invariance(method):
+    """Sequence parallelism rewrites all-reduce into reduce-scatter +
+    all-gather, and both carry the same size gate all-reduce had. Only the
+    all-reduce buffers are sized for invariance, so both must decline.
+
+    Note this closes the dispatch door only. Sequence parallelism remains
+    batch-variant for a separate reason above the communicator: the pass is
+    applied per compile range and gated on `compile_range.start >=
+    sp_min_token_num`, so the reduction structure still tracks token count.
+    """
+    assert getattr(CustomAllreduce, method)(_Gate(), torch.empty(8)) is False

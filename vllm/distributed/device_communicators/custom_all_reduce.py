@@ -581,6 +581,13 @@ class CustomAllreduce:
     def should_custom_all_gather(self, inp: torch.Tensor) -> bool:
         if self.disabled or not current_platform.is_cuda():
             return False
+        if envs.VLLM_BATCH_INVARIANT:
+            # Size-gated on `inp_size <= max_size` below, so the backend
+            # tracks tensor size and therefore batch composition -- the #50136
+            # defect, reachable here because the sequence-parallel pass
+            # rewrites all-reduce into reduce-scatter + all-gather. Only the
+            # all-reduce buffers are sized for invariance, so let NCCL carry it.
+            return False
         if self.world_size == 16 and not self.mnnvl_only:
             return False
         inp_size = inp.nbytes
@@ -634,6 +641,9 @@ class CustomAllreduce:
 
     def should_custom_reduce_scatter(self, inp: torch.Tensor) -> bool:
         if self.disabled or not current_platform.is_cuda():
+            return False
+        if envs.VLLM_BATCH_INVARIANT:
+            # Same size gate, same batch dependence: see should_custom_all_gather.
             return False
         if self.world_size == 16 and not self.mnnvl_only:
             return False
