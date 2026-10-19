@@ -222,6 +222,60 @@ def test_custom_allreduce_size_gate_ignored_under_batch_invariance(
 
 
 @pytest.mark.parametrize("batch_invariant", [False, True])
+def test_custom_allreduce_alignment_gate_ignored_under_batch_invariance(
+    batch_invariant: bool,
+) -> None:
+    """Batch invariance must not switch backends on the 16-byte alignment,
+    which depends on the batch size when a row isn't 16-byte aligned."""
+    communicator = car.CustomAllreduce.__new__(car.CustomAllreduce)
+    communicator.disabled = False
+    communicator.world_size = 2
+    communicator.max_size = 1024
+    communicator.batch_invariant = batch_invariant
+    communicator._ptr = 0
+
+    # bf16 rows of 14 elements: 3 rows are 84 bytes, 8 rows are 224 bytes.
+    assert communicator.should_custom_ar(torch.empty(3, 14, dtype=torch.bfloat16)) is (
+        batch_invariant
+    )
+    assert communicator.should_custom_ar(torch.empty(8, 14, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize(
+    ("dtype", "numel"),
+    [(torch.float16, 37), (torch.bfloat16, 1), (torch.float32, 6)],
+)
+def test_custom_allreduce_pads_unaligned_inputs(
+    monkeypatch, dtype: torch.dtype, numel: int
+) -> None:
+    """Unaligned inputs are reduced as a zero-padded copy in 16-byte packs,
+    across chunk boundaries, and only the real elements are written back."""
+    calls = []
+
+    def fake_all_reduce(ptr, inp, out, reg_buffer, reg_buffer_sz_bytes):
+        assert (inp.numel() * inp.element_size()) % 16 == 0
+        calls.append(inp.clone())
+        out.copy_(inp * 2)
+
+    monkeypatch.setattr(car.ops, "all_reduce", fake_all_reduce)
+    communicator = car.CustomAllreduce.__new__(car.CustomAllreduce)
+    communicator.disabled = False
+    communicator._ptr = 0
+    communicator.rank = 0
+    communicator.buffer_ptrs = [0]
+    communicator.max_size = 64
+
+    inp = torch.arange(1, numel + 1, dtype=dtype)
+    out = communicator.all_reduce(inp, registered=False)
+
+    assert out.shape == inp.shape
+    assert torch.equal(out, inp * 2)
+    reduced = torch.cat(calls)
+    assert torch.equal(reduced[:numel], inp)
+    assert not reduced[numel:].any()
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
 def test_custom_reduce_scatter_disabled_under_batch_invariance(
     monkeypatch, batch_invariant: bool
 ) -> None:
@@ -703,6 +757,62 @@ def chunked_allreduce(
                 out = fa.all_reduce(inp, registered=True)
         graph.replay()
         assert torch.equal(out, ref)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def unaligned_allreduce(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+):
+    """Under batch invariance, rows that aren't 16-byte aligned stay on the
+    custom path and reduce to the same bits at every batch size, both eagerly
+    and inside a CUDA graph."""
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        m.setenv("VLLM_CUSTOM_ALLREDUCE_ALGO", "1stage")
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        group = get_tp_group().device_group
+        fa = get_tp_group().device_communicator.ca_comm
+        fa.batch_invariant = True
+
+        # bf16 rows of 14 elements (28 bytes): odd row counts are unaligned.
+        torch.manual_seed(rank)
+        full = torch.randn(64, 14, device=device).to(torch.bfloat16)
+        gathered = [torch.empty_like(full) for _ in range(tp_size)]
+        dist.all_gather(gathered, full, group=group)
+        ref = gathered[0].float()
+        for peer in gathered[1:]:
+            ref = ref + peer.float()
+        ref = ref.to(torch.bfloat16)
+
+        for num_rows in (1, 3, 8, 37, 64):
+            inp = full[:num_rows]
+            out = fa.all_reduce(inp, registered=False)
+            assert torch.equal(out, ref[:num_rows]), num_rows
+
+        inp = full[:37]
+        with fa.capture():
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = fa.all_reduce(inp, registered=True)
+        graph.replay()
+        assert torch.equal(out, ref[:37])
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_custom_allreduce_unaligned_under_batch_invariance(
+    monkeypatch: pytest.MonkeyPatch, tp_size
+):
+    if tp_size > torch.accelerator.device_count():
+        pytest.skip("Not enough GPUs to run the test.")
+    multi_process_parallel(monkeypatch, tp_size, 1, unaligned_allreduce)
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])

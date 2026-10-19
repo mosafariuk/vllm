@@ -502,8 +502,10 @@ class CustomAllreduce:
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             return False
         inp_size = inp.numel() * inp.element_size()
-        # custom allreduce requires input byte size to be multiples of 16
-        if inp_size % 16 != 0:
+        # custom allreduce requires input byte size to be multiples of 16.
+        # Under batch invariance all_reduce pads the input instead, so the
+        # backend doesn't depend on the batch size.
+        if inp_size % 16 != 0 and not self.batch_invariant:
             return False
         if not is_weak_contiguous(inp):
             return False
@@ -524,6 +526,17 @@ class CustomAllreduce:
         """
         if out is None:
             out = torch.empty_like(inp)
+        pad_numel = -inp.numel() % (16 // inp.element_size())
+        if pad_numel:
+            # The kernel reduces 16-byte packs. Reduce a zero-padded copy:
+            # each element is reduced on its own, so the padding can't change
+            # the result of any real element.
+            numel = inp.numel()
+            flat_inp = inp.as_strided((numel,), (1,), inp.storage_offset())
+            flat_out = out.as_strided((numel,), (1,), out.storage_offset())
+            padded = torch.nn.functional.pad(flat_inp, (0, pad_numel))
+            flat_out.copy_(self.all_reduce(padded, registered=registered)[:numel])
+            return out
         chunk_numel = self.max_size // inp.element_size()
         if inp.numel() <= chunk_numel:
             self._all_reduce_chunk(inp, out, registered)
