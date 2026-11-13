@@ -48,6 +48,10 @@ logger = init_logger(__name__)
 class CPUAttentionBackend(AttentionBackend):
     forward_includes_kv_cache_update: bool = False
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True  # PROTOTYPE: under test
+
     supported_dtypes: ClassVar[list[torch.dtype]] = [
         torch.float16,
         torch.bfloat16,

@@ -1384,6 +1384,52 @@ def _resolve_block_sizes():
         _fp32_num_stages = 2
 
 
+# PROTOTYPE (not for upstream as is): batch-invariant matmul on CPU.
+# Each output row is one gemv over its own input row, so no row's bits can
+# depend on which other rows share the call.
+def _mm_rowwise_cpu(a, b, bias=None):
+    bt = b.t().contiguous()
+    out = torch.empty(a.shape[0], b.shape[1], dtype=a.dtype)
+    for i in range(a.shape[0]):
+        torch.mv(bt, a[i], out=out[i])
+    if bias is not None:
+        out += bias
+    return out
+
+
+def _mm_cpu(a, b):
+    return _mm_rowwise_cpu(a, b)
+
+
+def _addmm_cpu(bias, a, b, *, beta=1, alpha=1):
+    out = _mm_rowwise_cpu(a, b)
+    if alpha != 1:
+        out *= alpha
+    return out + (bias if beta == 1 else beta * bias)
+
+
+def _linear_cpu(input, weight, bias=None):
+    out = _mm_rowwise_cpu(input.reshape(-1, input.shape[-1]), weight.t(), bias=bias)
+    return out.view(*input.shape[:-1], out.shape[-1])
+
+
+def _matmul_cpu(a, b, *, out=None):
+    if b.dim() == 2 and a.dim() >= 2:
+        r = _mm_rowwise_cpu(a.reshape(-1, a.shape[-1]), b)
+        r = r.view(*a.shape[:-1], b.shape[1])
+    elif a.dim() == 1 and b.dim() == 2:
+        r = _mm_rowwise_cpu(a[None], b)[0]
+    elif a.dim() == 2 and b.dim() == 1:
+        r = torch.mv(a, b)
+    elif a.dim() == 1 and b.dim() == 1:
+        r = torch.dot(a, b)
+    else:
+        # batched right operand: bmm treats each batch entry separately
+        r = torch.einsum("...ij,...jk->...ik", a, b)
+    return r if out is None else out.copy_(r)
+
+
+
 def enable_batch_invariant_mode():
     global _batch_invariant_MODE, _batch_invariant_LIB
     global _fp16_block_size_n, _fp32_block_size_n, _fp32_num_stages
@@ -1396,6 +1442,14 @@ def enable_batch_invariant_mode():
     _batch_invariant_LIB = torch.library.Library("aten", "IMPL")
 
     key = current_platform.dispatch_key
+    if current_platform.is_cpu():
+        # PROTOTYPE: row-wise matmul; the other aten ops measured so far are
+        # already independent of the row count on CPU.
+        _batch_invariant_LIB.impl("aten::mm", _mm_cpu, key)
+        _batch_invariant_LIB.impl("aten::addmm", _addmm_cpu, key)
+        _batch_invariant_LIB.impl("aten::matmul", _matmul_cpu, key)
+        _batch_invariant_LIB.impl("aten::linear", _linear_cpu, key)
+        return
     if current_platform.is_cuda_alike():
         if current_platform.is_rocm() or current_platform.is_device_capability_family(
             80
