@@ -501,6 +501,7 @@ set(VLLM_EXT_SRC
     "csrc/cpu/mamba_cpu.cpp"
     "csrc/cpu/dynamic_4bit_int_moe_cpu.cpp"
     "csrc/cpu/cpu_fused_moe.cpp"
+    "csrc/cpu/cpu_bi_gemm.cpp"
     "csrc/cpu/cpu_attn.cpp"
     "csrc/cpu/cpu_isa.cpp"
     "csrc/cpu/sampling_kernels.cpp"
@@ -589,6 +590,7 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/shm.cpp"
         "csrc/cpu/cpu_wna16.cpp"
         "csrc/cpu/cpu_fused_moe.cpp"
+    "csrc/cpu/cpu_bi_gemm.cpp"
         "csrc/cpu/utils.cpp"
         "csrc/cpu/spec_decode_utils.cpp"
         "csrc/cpu/cpu_attn.cpp"
@@ -608,6 +610,7 @@ if (ENABLE_X86_ISA)
     set(VLLM_EXT_SRC_AVX2
         "csrc/cpu/sgl-kernels/fla.cpp"
         "csrc/cpu/cpu_fused_moe.cpp"
+    "csrc/cpu/cpu_bi_gemm.cpp"
         "csrc/cpu/utils.cpp"
         "csrc/cpu/spec_decode_utils.cpp"
         "csrc/cpu/cpu_attn.cpp"

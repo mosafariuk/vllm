@@ -1384,18 +1384,51 @@ def _resolve_block_sizes():
         _fp32_num_stages = 2
 
 
-# PROTOTYPE (not for upstream as is): batch-invariant matmul on CPU.
-# Each output row is one gemv over its own input row, so a row's result does
-# not see the other rows in the call (stable in the tests run; proof of cause
-# only, slow Python loop).
-def _mm_rowwise_cpu(a, b, bias=None):
-    bt = b.t().contiguous()
-    out = torch.empty(a.shape[0], b.shape[1], dtype=a.dtype)
-    for i in range(a.shape[0]):
-        torch.mv(bt, a[i], out=out[i])
+# PROTOTYPE: batch-invariant matmul on CPU through the cpu_bi_gemm kernel,
+# which accumulates every output element over k in index order, so a row's
+# result does not depend on the other rows in the call.
+_cpu_packed_weights: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _pack_weight_cpu(weight):
+    # [N, K] -> packed [N rounded up to 32, K]
+    w = weight.detach().contiguous()
+    pad = -w.shape[0] % 32
+    if pad:
+        w = torch.cat([w, w.new_zeros(pad, w.shape[1])])
+    packed = torch.empty_like(w)
+    torch.ops._C.prepack_moe_weight(w[None], packed[None], "vec")
+    return packed
+
+
+def _packed_weight_cpu(weight):
+    # shortcut: only nn.Parameter weights are cached (kept alive, one packed
+    # copy each); anything else is packed on every call. Upgrade: pack at load.
+    if not isinstance(weight, torch.nn.Parameter):
+        return _pack_weight_cpu(weight)
+    entry = _cpu_packed_weights.get(id(weight))
+    if entry is None or entry[0] is not weight:
+        entry = (weight, _pack_weight_cpu(weight))
+        _cpu_packed_weights[id(weight)] = entry
+    return entry[1]
+
+
+def _gemm_cpu(a, weight, bias=None):
+    # a [M, K], weight [N, K] -> [M, N]
+    n = weight.shape[0]
+    packed = _packed_weight_cpu(weight)
+    a = a.to(packed.dtype).contiguous()
     if bias is not None:
-        out += bias
-    return out
+        bias = bias.to(packed.dtype).contiguous()
+        if packed.shape[0] != n:
+            bias = torch.cat([bias, bias.new_zeros(packed.shape[0] - n)])
+    out = torch.empty(a.shape[0], packed.shape[0], dtype=packed.dtype)
+    torch.ops._C.cpu_bi_gemm(out, a, packed, bias)
+    return out if packed.shape[0] == n else out[:, :n].contiguous()
+
+
+def _mm_rowwise_cpu(a, b, bias=None):
+    return _gemm_cpu(a, b.t(), bias)
 
 
 def _mm_cpu(a, b):
@@ -1410,7 +1443,7 @@ def _addmm_cpu(bias, a, b, *, beta=1, alpha=1):
 
 
 def _linear_cpu(input, weight, bias=None):
-    out = _mm_rowwise_cpu(input.reshape(-1, input.shape[-1]), weight.t(), bias=bias)
+    out = _gemm_cpu(input.reshape(-1, input.shape[-1]), weight, bias)
     return out.view(*input.shape[:-1], out.shape[-1])
 
 
@@ -1445,6 +1478,8 @@ def enable_batch_invariant_mode():
 
     key = current_platform.dispatch_key
     if current_platform.is_cpu():
+        import vllm._cpu_ops  # noqa: F401  loads the _C extension
+
         # PROTOTYPE: row-wise matmul only. layer_norm, softmax, log_softmax,
         # gelu, relu and add showed no row-count dependence in the tests;
         # logsumexp and sum/mean over rows wider than 32768 did, and are not

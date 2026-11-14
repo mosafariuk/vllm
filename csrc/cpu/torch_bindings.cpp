@@ -340,6 +340,10 @@ void cpu_gemm_wna16(const torch::Tensor& input, const torch::Tensor& q_weight,
 void prepack_moe_weight(const torch::Tensor& weight,
                         torch::Tensor& packed_weight, const std::string& isa);
 
+void cpu_bi_gemm(torch::Tensor& output, const torch::Tensor& input,
+                 const torch::Tensor& packed_weight,
+                 const std::optional<torch::Tensor>& bias);
+
 void cpu_fused_moe(torch::Tensor& output, const torch::Tensor& input,
                    const torch::Tensor& w13, const torch::Tensor& w2,
                    const std::optional<torch::Tensor>& w13_bias,
@@ -1008,6 +1012,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "prepack_moe_weight(Tensor weight, Tensor(a1!) packed_weight, str isa) "
       "-> ()");
   ops.impl("prepack_moe_weight", torch::kCPU, &prepack_moe_weight);
+  ops.def(
+      "cpu_bi_gemm(Tensor(a0!) output, Tensor input, Tensor packed_weight, "
+      "Tensor? bias) -> ()");
+  ops.impl("cpu_bi_gemm", torch::kCPU, &cpu_bi_gemm);
   ops.def(
       "cpu_fused_moe(Tensor(a0!) output, Tensor input, Tensor w13, Tensor w2, "
       "Tensor? w13_bias, Tensor? w2_bias, Tensor topk_weights, Tensor topk_id, "
